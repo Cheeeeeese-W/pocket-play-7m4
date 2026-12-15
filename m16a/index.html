@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow,noarchive">
+<meta name="theme-color" content="#0a172a">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: data:; connect-src 'self'; frame-src 'self' about:; base-uri 'none'; form-action 'none'">
+<title>加密试玩</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;color:#f0f7fa;background:#15252d;font:16px/1.6 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+main{min-height:100vh;min-height:100dvh;display:grid;place-content:center;padding:24px;background:radial-gradient(ellipse at top,#163954,transparent 78%)}
+section{width:min(100%,365px);margin:auto}
+b{font-size:14px;color:#8cdad5;letter-spacing:.14em}
+h1{font-size:25px;line-height:1.4;margin:10px 0 8px;letter-spacing:.04em}
+p{color:#c7d9e4;margin:0;max-width:22em}
+input,button{font:inherit;border-radius:12px;padding:12px 15px;display:block;width:100%;margin-top:16px}
+input{background:#061728;color:inherit;border:1px solid #55859f}
+button{background:#abeae1;color:#0d2832;font-weight:700;border:none;cursor:pointer}
+iframe{display:block;position:fixed;inset:env(safe-area-inset-top,0px) 0 auto;width:100%;height:100vh;height:calc(100dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));border:0}
+</style>
+</head>
+<body>
+<main id="screen"><section>
+<b>私人试玩</b>
+<h1 id="title" aria-live="polite">正在准备游戏</h1>
+<p id="detail">正在检查浏览器支持。</p>
+<div id="entry" hidden>
+<input id="piece" autocapitalize="off" autocorrect="off" aria-label="试玩链接末尾的密钥" type="password" inputmode="text" placeholder="粘贴链接中 # 后面的内容" autocomplete="off" spellcheck="false">
+<button id="unlock" type="button">打开游戏</button>
+</div>
+<button id="retry" type="button" hidden>重试</button>
+<noscript>请在允许 JavaScript 的浏览器中打开。</noscript>
+</section></main>
+<script>
+(() => {
+  'use strict';
+  const el=id=>document.getElementById(id);
+  const msg=(title,detail,entry=false,retry=false)=>{
+    el('title').textContent=title;
+    el('detail').textContent=detail;
+    el('entry').hidden=!entry;
+    el('retry').hidden=!retry;
+  };
+  const ask=()=>msg('需要完整的试玩链接','请从原消息打开完整链接。如果浏览器丢掉了链接末尾，可以在这里粘贴 # 后的密钥。请勿输入账号密码。',true);
+  async function open(value){
+    const keyText=value.trim().split('#').pop();
+    if(!/^[a-f0-9]{64}$/i.test(keyText))return ask();
+    if(!window.crypto || !crypto.subtle)return msg('当前浏览器不支持解密','请复制包含 # 的完整链接，用最新版 Chrome 或 Safari 打开。');
+    msg('正在下载游戏','本次试玩独立运行，不会读写存档。');
+    let data;
+    try{
+      const response=await fetch('./game.bin?v=292a1433a927',{cache:'no-cache',credentials:'omit',referrerPolicy:'no-referrer'});
+      if(!response.ok)throw Error();
+      data=new Uint8Array(await response.arrayBuffer());
+      if(data.length<29)throw Error();
+    }catch{
+      el('retry').onclick=()=>open(keyText);
+      return msg('下载未完成','请检查网络连接，然后重试。',false,true);
+    }
+    msg('正在本机解密','即将进入游戏。');
+    try{
+      const raw=Uint8Array.from(keyText.match(/../g),v=>parseInt(v,16));
+      const key=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['decrypt']);
+      const bytes=await crypto.subtle.decrypt({name:'AES-GCM',iv:data.slice(0,12)},key,data.subarray(12));
+      const frame=document.createElement('iframe');
+      frame.title='试玩';
+      frame.setAttribute('sandbox','allow-scripts');
+      frame.setAttribute('allow','autoplay');
+      frame.referrerPolicy='no-referrer';
+      frame.srcdoc=new TextDecoder().decode(bytes);
+      document.body.replaceChildren(frame);
+    }catch{
+      msg('无法解密游戏','请核对链接是否完整，再用原始链接打开。',true);
+    }
+  }
+  el('unlock').onclick=()=>open(el('piece').value);
+  el('piece').onkeydown=e=>{if(e.key==='Enter')el('unlock').click()};
+  window.addEventListener('hashchange',()=>location.reload());
+  open(location.hash);
+})();
+</script>
+</body>
+</html>
