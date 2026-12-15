@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow,noarchive">
+<meta name="theme-color" content="#0a172a">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: data:; connect-src 'self'; frame-src 'self' about:; base-uri 'none'; form-action 'none'">
+<title>加密试玩</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;color:#f0f7fa;background:#0a172a;font:16px/1.6 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+main{min-height:100vh;min-height:100dvh;display:grid;place-content:center;padding:24px;background:radial-gradient(ellipse at top,#163954,transparent 78%)}
+section{width:min(100%,365px);margin:auto}
+b{font-size:14px;color:#8cdad5;letter-spacing:.14em}
+h1{font-size:25px;line-height:1.4;margin:10px 0 8px;letter-spacing:.04em}
+p{color:#c7d9e4;margin:0;max-width:22em}
+input,button{font:inherit;border-radius:12px;padding:12px 15px;display:block;width:100%;margin-top:16px}
+input{background:#061728;color:inherit;border:1px solid #55859f}
+button{background:#abeae1;color:#0d2832;font-weight:700;border:none;cursor:pointer}
+iframe{display:block;position:fixed;inset:env(safe-area-inset-top,0px) 0 auto;width:100%;height:100vh;height:calc(100dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));border:0}
+</style>
+</head>
+<body>
+<main id="screen"><section>
+<b>私人试玩</b>
+<h1 id="title" aria-live="polite">正在准备游戏</h1>
+<p id="detail">正在检查浏览器支持。</p>
+<div id="entry" hidden>
+<input id="piece" aria-label="试玩链接末尾的密钥" type="password" inputmode="text" placeholder="粘贴链接中 # 后面的内容" autocomplete="off" spellcheck="false">
+<button id="unlock" type="button">打开游戏</button>
+</div>
+<button id="retry" type="button" hidden>重试</button>
+<noscript>请在允许 JavaScript 的浏览器中打开。</noscript>
+</section></main>
+<script>// Shared by the standalone build and the generic hosting page. No app-specific data here.
+(() => {
+  'use strict';
+  const limit=96*1024;
+  const bytes=s=>new TextEncoder().encode(s);
+  const validRevision=n=>Number.isSafeInteger(n)&&n>=0;
+  const failure=code=>({ok:false,code});
+  const validBody=s=>typeof s==='string'&&s.length>0&&s.length<=limit&&bytes(s).length<=limit;
+  async function open(slot,secret){
+    // Use a different key from the download. Never persist the link, raw key or its hash.
+    let key=null;
+    if(secret){
+      const base=await crypto.subtle.importKey('raw',secret,'HKDF',false,['deriveKey']);
+      key=await crypto.subtle.deriveKey({name:'HKDF',hash:'SHA-256',salt:bytes(slot),info:bytes('device/v1')},base,
+        {name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+    }
+    const options=(iv,rev)=>({name:'AES-GCM',iv,additionalData:bytes(slot+'/'+rev)});
+    const db=await new Promise((resolve,reject)=>{
+      const r=indexedDB.open('pocket-device-v1',1);
+      r.onupgradeneeded=()=>r.result.createObjectStore('records');
+      r.onblocked=r.onerror=()=>reject(new Error('storage'));
+      r.onsuccess=()=>resolve(r.result);
+    });
+    db.onversionchange=()=>db.close();
+    async function seal(body,rev){
+      if(!key)return {body,rev};
+      const iv=crypto.getRandomValues(new Uint8Array(12));
+      const data=await crypto.subtle.encrypt(options(iv,rev),key,bytes(body));
+      return {iv,data,rev};
+    }
+    async function decode(item){
+      if(!item)return null;
+      try{
+        const body=key?new TextDecoder('utf-8',{fatal:true}).decode(
+          await crypto.subtle.decrypt(options(item.iv,item.rev),key,item.data)):item.body;
+        return validBody(body)?body:null;
+      }catch{return null}
+    }
+    function transaction(next,expected,preserve){
+      // Perform the version comparison and replacement inside ONE readwrite IDB
+      // transaction. Encryption runs before this transaction, never in the gap.
+      return new Promise((resolve,reject)=>{
+        const tx=db.transaction('records',next?'readwrite':'readonly'),store=tx.objectStore('records');
+        const read=store.get(slot);
+        let result;
+        read.onsuccess=()=>{
+          const row=read.result??{rev:0,head:null,backup:null};
+          if(!validRevision(row.rev))result=failure('corrupt');
+          else if(!next)result={ok:true,...row};
+          else if(row.rev!==expected)result=failure('stale');
+          else{
+            store.put({rev:next.rev,head:next,backup:preserve?row.backup:row.head},slot);
+            result={ok:true,rev:next.rev};
+          }
+        };
+        tx.oncomplete=()=>resolve(result);
+        tx.onabort=()=>reject(new Error('storage'));
+      });
+    }
+    async function request(m){
+      try{
+        if(m?.op==='read'){
+          const row=await transaction();
+          if(!row.ok)return row;
+          const [head,backup]=await Promise.all([decode(row.head),decode(row.backup)]);
+          return {ok:true,rev:row.rev,head,backup,damaged:row.rev>0&&head===null};
+        }
+        if(m?.op!=='write'||!validBody(m.body)||!validRevision(m.rev)||m.rev===Number.MAX_SAFE_INTEGER)
+          return failure('invalid');
+        return await transaction(await seal(m.body,m.rev+1),m.rev,m.preserve===true);
+      }catch{return failure('storage')}
+    }
+    return {request,close:()=>db.close()};
+  }
+  function host(frame,slot,secret){
+    let pending;
+    function listen(event){
+      if(!frame.isConnected||event.source!==frame.contentWindow||event.origin!=='null'||
+         event.data?.channel!=='pocket-device-v1'||event.ports.length!==1)return;
+      const port=event.ports[0];
+      const m=event.data;
+      if(m.op!=='read'&&(m.op!=='write'||!validBody(m.body)||!validRevision(m.rev))){
+        port.postMessage(failure('invalid'));port.close();return;
+      }
+      pending??=open(slot,secret);
+      pending.then(db=>db.request(m)).catch(()=>{pending=null;return failure('storage')})
+        .then(reply=>{port.postMessage(reply);port.close()});
+    }
+    window.addEventListener('message',listen);
+  }
+  function client(slot){
+    const framed=window.parent!==window;
+    let pending;
+    return async m=>{
+      if(!framed){
+        try{
+          pending??=open(slot);
+          return await (await pending).request(m);
+        }catch{pending=null;return failure('storage')}
+      }
+      if(location.href!=='about:srcdoc')return failure('storage');
+      return new Promise(resolve=>{
+        const {port1,port2}=new MessageChannel();
+        const finish=response=>{clearTimeout(timer);port1.close();resolve(response)};
+        const timer=setTimeout(()=>finish(failure('timeout')),6000);
+        port1.onmessage=e=>finish(e.data);
+        parent.postMessage({...m,channel:'pocket-device-v1'},'*',[port2]);
+      });
+    };
+  }
+  window.PocketVault={client,host};
+})();
+</script>
+<script>
+(() => {
+  'use strict';
+  const el=id=>document.getElementById(id);
+  const msg=(title,detail,entry=false,retry=false)=>{
+    el('title').textContent=title;
+    el('detail').textContent=detail;
+    el('entry').hidden=!entry;
+    el('retry').hidden=!retry;
+  };
+  const ask=()=>msg('需要完整的试玩链接','请从原消息打开完整链接。如果浏览器丢掉了链接末尾，可以在这里粘贴 # 后的密钥。请勿输入账号密码。',true);
+  async function open(value){
+    const keyText=value.trim().split('#').pop();
+    if(!/^[a-f0-9]{64}$/i.test(keyText))return ask();
+    if(!window.crypto || !crypto.subtle)return msg('当前浏览器不支持解密','请复制包含 # 的完整链接，用最新版 Chrome 或 Safari 打开。');
+    msg('正在下载游戏','加载完成后就能开始，进度保存在这个浏览器。');
+    let data;
+    try{
+      const response=await fetch('./game.bin',{cache:'no-cache',credentials:'omit',referrerPolicy:'no-referrer'});
+      if(!response.ok)throw Error();
+      data=new Uint8Array(await response.arrayBuffer());
+      if(data.length<29)throw Error();
+    }catch{
+      el('retry').onclick=()=>open(keyText);
+      return msg('下载未完成','请检查网络连接，然后重试。',false,true);
+    }
+    msg('正在本机解密','即将进入游戏。');
+    try{
+      const raw=Uint8Array.from(keyText.match(/../g),v=>parseInt(v,16));
+      const key=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['decrypt']);
+      const bytes=await crypto.subtle.decrypt({name:'AES-GCM',iv:data.slice(0,12)},key,data.subarray(12));
+      const frame=document.createElement('iframe');
+      frame.title='试玩';
+      frame.setAttribute('sandbox','allow-scripts allow-downloads');
+      frame.setAttribute('allow','autoplay');
+      frame.referrerPolicy='no-referrer';
+      function childPrefs(bits){
+  try{
+    let last=bits===-1?null:JSON.stringify({reduced:!!(bits&1),night:!!(bits&2)});
+    Object.defineProperty(window,'localStorage',{value:Object.freeze({
+      getItem(){return last},
+      setItem(_,s){
+        const d=JSON.parse(s);
+        if(typeof d?.night!=='boolean'||typeof d?.reduced!=='boolean')return;
+        last=s;
+        parent.postMessage({channel:'view-v1',flags:Number(d.reduced)+2*Number(d.night)},'*');
+      }
+    })});
+  }catch{}
+}
+function displayHost(frame,bytes){
+  const slot='view-v1/'+location.pathname.replace(/index\.html$/,'');
+  let bits=-1;
+  try{
+    const v=localStorage.getItem(slot);
+    if(v!==null&&/^[0-3]$/.test(v))bits=Number(v);
+  }catch{}
+  window.addEventListener('message',e=>{
+    if(!frame.isConnected||e.source!==frame.contentWindow||e.origin!=='null'||e.data?.channel!=='view-v1')return;
+    const n=e.data.flags;
+    if(Number.isInteger(n)&&n>=0&&n<=3)try{localStorage.setItem(slot,String(n))}catch{}
+  });
+  const init='<script>('+childPrefs.toString()+')('+bits+')<\/script>';
+  frame.srcdoc=new TextDecoder().decode(bytes).replace('<head>','<head>'+init);
+}
+      displayHost(frame,bytes);
+      PocketVault.host(frame,'main/'+location.pathname.replace(/index\.html$/,''),raw);
+      document.body.replaceChildren(frame);
+    }catch{
+      msg('无法解密游戏','请核对链接是否完整，再用原始链接打开。',true);
+    }
+  }
+  el('unlock').onclick=()=>open(el('piece').value);
+  el('piece').onkeydown=e=>{if(e.key==='Enter')el('unlock').click()};
+  window.addEventListener('hashchange',()=>location.reload());
+  open(location.hash);
+})();
+</script>
+</body>
+</html>
