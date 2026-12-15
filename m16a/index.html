@@ -54,7 +54,7 @@ iframe{display:block;position:fixed;inset:env(safe-area-inset-top,0px) 0 auto;wi
     msg('正在下载游戏','本次试玩独立运行，不会读写存档。');
     let data;
     try{
-      const response=await fetch('./game.bin?v=292a1433a927',{cache:'no-cache',credentials:'omit',referrerPolicy:'no-referrer'});
+      const response=await fetch('./game.bin?v=d74eb311297b',{cache:'no-cache',credentials:'omit',referrerPolicy:'no-referrer'});
       if(!response.ok)throw Error();
       data=new Uint8Array(await response.arrayBuffer());
       if(data.length<29)throw Error();
